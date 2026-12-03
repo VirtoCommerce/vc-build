@@ -101,6 +101,26 @@ Installs the platform according to `vc-package.json`.
 vc-build InstallPlatform
 ```
 ---
+## GrabMigrator
+Grabs the EF Core migrations the platform would apply at startup (platform, security and every installed module) from the binaries of the deployed platform in the current folder, and writes them to `.sql` files: one per DbContext, `_combined.sql` (all scripts for the platform database in dependency order) and `_summary.md`. No source code or `dotnet-ef` is needed. Nothing is applied and the platform is not started.
+
+By default no database is accessed: every context gets its full idempotent script, safe to run against a database in any state. The database provider and connection strings are read from `appsettings.json` and can be overridden by the `DatabaseProvider` and `ConnectionStrings__VirtoCommerce` environment variables.
+
+### Parameters
+- `GrabMigratorOutput`: Output folder (optional, defaults to `migration-scripts` in the platform folder)
+- `GrabMigratorPendingOnly`: Script only the migrations not yet applied; reads the migration history of the target databases (read-only)
+- `GrabMigratorIncludeEmpty`: With `GrabMigratorPendingOnly`, also write files for contexts with no pending migrations
+- `DiscoveryPath`: Override the modules folder
+- `GrabMigratorConfig`: Legacy mode: grab from source code or apply scripts, configured by a JSON file
+
+### Usage
+```console
+vc-build GrabMigrator
+vc-build GrabMigrator -GrabMigratorOutput ../migration-scripts
+vc-build GrabMigrator -GrabMigratorPendingOnly
+vc-build GrabMigrator -GrabMigratorConfig grab.json
+```
+---
 ## Uninstall
 Removes specified modules.
 
