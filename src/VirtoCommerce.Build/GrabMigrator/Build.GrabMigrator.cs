@@ -1,3 +1,12 @@
+using System;
+using System.IO;
+using GrabMigrator.Binaries;
+using Microsoft.Extensions.Configuration;
+using Nuke.Common;
+using Nuke.Common.IO;
+using PlatformTools;
+using PlatformTools.Modules;
+using VirtoCommerce.Platform.Core.Common;
 using GrabMigratorNamespace = GrabMigrator;
 
 namespace VirtoCommerce.Build
