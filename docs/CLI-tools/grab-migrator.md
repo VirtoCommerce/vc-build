@@ -20,6 +20,7 @@ Options:
 | `--grab-migrator-output <path>` | Output folder. Default: `<platform>/migration-scripts`. |
 | `--grab-migrator-pending-only` | Script only the migrations not yet applied. Reads `__EFMigrationsHistory` of the target databases (read-only). Without it, no database is accessed and every context gets its full script. |
 | `--grab-migrator-include-empty` | With `--grab-migrator-pending-only`: also write files for contexts with no pending migrations. |
+| `--grab-migrator-database-provider <name>` | Database provider: `SqlServer`, `PostgreSql` or `MySql`. Overrides `DatabaseProvider` from the platform configuration. Default: the configured provider, then `SqlServer`. |
 | `--discovery-path <path>` | Modules folder, if not the one from `appsettings.json` (`VirtoCommerce:DiscoveryPath`, default `./modules`). |
 
 The database provider and connection strings are read as the platform reads them: `appsettings.json`,
@@ -27,6 +28,7 @@ The database provider and connection strings are read as the platform reads them
 editing files:
 
 ```
+vc-build GrabMigrator --grab-migrator-database-provider PostgreSql
 DatabaseProvider=SqlServer ConnectionStrings__VirtoCommerce="Data Source=...;Initial Catalog=..." vc-build GrabMigrator
 ```
 
