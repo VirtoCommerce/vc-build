@@ -19,6 +19,8 @@ namespace GrabMigrator
     /// </summary>
     internal static partial class GrabMigrator
     {
+        private static readonly JsonSerializerOptions _indentedJsonOptions = new() { WriteIndented = true };
+
         public static void Do(string configFilePath)
         {
             OutBox("VirtoCommerce EF-migration grabbing and applying tool.");
@@ -151,7 +153,7 @@ namespace GrabMigrator
                 GrabConnectionStringsRefsFromModules(config.ConnectionStringsRefs, migrationDirectory);
             }
 
-            File.WriteAllText(configFilePath, JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true }));
+            File.WriteAllText(configFilePath, JsonSerializer.Serialize(config, _indentedJsonOptions));
 
             var connectionStrings = ResolveConnectionStrings(config);
 
@@ -234,7 +236,7 @@ namespace GrabMigrator
                 .OrderBy(e => e.Module, StringComparer.OrdinalIgnoreCase)
                 .Select(e => new { module = e.Module, server = e.Server, database = e.Database })
                 .ToList();
-            File.WriteAllText(Path.Combine(statementsDir, "_databases.json"), JsonSerializer.Serialize(jsonModel, new JsonSerializerOptions { WriteIndented = true }));
+            File.WriteAllText(Path.Combine(statementsDir, "_databases.json"), JsonSerializer.Serialize(jsonModel, _indentedJsonOptions));
         }
 
         private static string SanitizeFileName(string value)

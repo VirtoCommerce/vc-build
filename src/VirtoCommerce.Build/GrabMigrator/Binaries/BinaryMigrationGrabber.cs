@@ -154,7 +154,7 @@ namespace GrabMigrator.Binaries
             return name;
         }
 
-        private void ScriptContext(EfReflection ef, DiscoveredContext context, string connectionString, ContextResult result,
+        private static void ScriptContext(EfReflection ef, DiscoveredContext context, string connectionString, ContextResult result,
             bool pendingOnly, HashSet<(string Server, string Database)> unreachableDatabases)
         {
             // Creating a context does not connect (except MySql, which detects the server version)
@@ -299,7 +299,7 @@ namespace GrabMigrator.Binaries
             return providerSpecific.Concat(neutral).ToList();
         }
 
-        private static IEnumerable<DiscoveredContext> FindContexts(PlatformAssemblyLoadContext loadContext, EfReflection ef, IEnumerable<string> assemblyPaths, string owner)
+        private static List<DiscoveredContext> FindContexts(PlatformAssemblyLoadContext loadContext, EfReflection ef, IEnumerable<string> assemblyPaths, string owner)
         {
             var seen = new HashSet<Type>();
 
