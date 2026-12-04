@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -32,6 +33,8 @@ namespace GrabMigrator.Binaries
         private const string ObsoleteAuthConnectionStringKey = "Auth:ConnectionString";
         private const string CombinedFileName = "_combined.sql";
         private const string SummaryFileName = "_summary.md";
+        private const string PlatformOwner = "Platform";
+        private const string SecurityOwner = "Security";
 
         private static readonly string _nl = Environment.NewLine;
 
@@ -56,10 +59,35 @@ namespace GrabMigrator.Binaries
                 throw new InvalidOperationException($"{PlatformMainAssembly} not found in {_platformPath}. Run vc-build in a deployed platform folder.");
             }
 
-            var platformVersion = FileVersionInfo.GetVersionInfo(platformMainAssembly).ProductVersion?.Split('+')[0];
+            var platformVersion = GetPlatformVersion(platformMainAssembly);
             Log.Information("Platform {Version} in {Path}, provider {Provider}, {Count} module(s)", platformVersion, _platformPath, _provider, _modules.Count);
 
+            var loadContext = CreateLoadContext(platformMainAssembly);
+            Log.Information("ASP.NET Core shared framework: {Path}", loadContext.SharedFrameworkDirectory ?? "(not found)");
+
+            var ef = new EfReflection(loadContext);
+            var contexts = DiscoverContexts(loadContext, ef);
+            Log.Information("Found {Count} DbContext(s) with migrations", contexts.Count);
+            Log.Information(GetModeLogMessage(pendingOnly));
+
+            Directory.CreateDirectory(outputPath);
+
+            var run = new GrabRun(ef, outputPath, includeEmpty, pendingOnly);
+            var results = contexts.Select(x => ProcessContext(run, x)).ToList();
+
+            WriteCombined(outputPath, results);
+            WriteSummary(outputPath, results, platformVersion, pendingOnly);
+
+            Log.Information("Migration scripts written to {Path}", outputPath);
+        }
+
+        private static string GetPlatformVersion(string platformMainAssembly) =>
+            FileVersionInfo.GetVersionInfo(platformMainAssembly).ProductVersion?.Split('+')[0];
+
+        private PlatformAssemblyLoadContext CreateLoadContext(string platformMainAssembly)
+        {
             var loadContext = new PlatformAssemblyLoadContext(platformMainAssembly);
+
             foreach (var module in _modules)
             {
                 var binDirectory = Path.Combine(module.FullPhysicalPath, "bin");
@@ -67,61 +95,63 @@ namespace GrabMigrator.Binaries
                 loadContext.AddModule(mainAssembly, binDirectory);
             }
 
-            Log.Information("ASP.NET Core shared framework: {Path}", loadContext.SharedFrameworkDirectory ?? "(not found)");
+            return loadContext;
+        }
 
-            var ef = new EfReflection(loadContext);
-            var contexts = DiscoverContexts(loadContext, ef);
-            Log.Information("Found {Count} DbContext(s) with migrations", contexts.Count);
-            Log.Information(pendingOnly
-                ? "Pending-only: reading the migration history of the target databases (read-only)"
-                : "Full idempotent scripts, no database access (use --grab-migrator-pending-only to script pending migrations only)");
+        private static string GetModeLogMessage(bool pendingOnly) => pendingOnly
+            ? "Pending-only: reading the migration history of the target databases (read-only)"
+            : "Full idempotent scripts, no database access (use --grab-migrator-pending-only to script pending migrations only)";
 
-            Directory.CreateDirectory(outputPath);
+        /// <summary>
+        /// Scripts one context and writes its file. Never throws: a failing context is logged and marked.
+        /// </summary>
+        private ContextResult ProcessContext(GrabRun run, DiscoveredContext context)
+        {
+            var name = GetUniqueName(context, run.UsedNames);
+            var connectionString = GetConnectionString(context);
+            var result = new ContextResult(name, context, MigrationSql.GetDatabase(connectionString));
 
-            var results = new List<ContextResult>();
-            var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var unreachableDatabases = new HashSet<(string Server, string Database)>();
-
-            foreach (var context in contexts)
+            try
             {
-                var name = usedNames.Add(context.Owner) ? context.Owner : $"{context.Owner}.{context.ContextType.Name}";
-                usedNames.Add(name);
-
-                var connectionString = GetConnectionString(context);
-                var result = new ContextResult(name, context, MigrationSql.GetDatabase(connectionString));
-
-                try
-                {
-                    ScriptContext(ef, context, connectionString, result, pendingOnly, unreachableDatabases);
-                }
-                catch (Exception ex)
-                {
-                    // Never let one context abort the whole run
-                    Log.Error(ex, "Failed to grab migrations for {Name} ({Type}); skipping", name, context.ContextType.FullName);
-                    result.Error = ex.Message;
-                    results.Add(result);
-                    continue;
-                }
-
-                if (result.Pending.Count == 0 && !includeEmpty)
-                {
-                    Log.Information("{Name}: up to date", name);
-                }
-                else
-                {
-                    File.WriteAllText(Path.Combine(outputPath, name + ".sql"), result.Sql);
-                    result.Written = true;
-                    Log.Information(pendingOnly && !result.Fallback ? "{Name}: {Count} pending migration(s)" : "{Name}: {Count} migration(s), full script",
-                        name, result.Pending.Count);
-                }
-
-                results.Add(result);
+                ScriptContext(run.Ef, context, connectionString, result, run.PendingOnly, run.UnreachableDatabases);
+            }
+            catch (Exception ex)
+            {
+                // Never let one context abort the whole run
+                Log.Error(ex, "Failed to grab migrations for {Name} ({Type}); skipping", name, context.ContextType.FullName);
+                result.Error = ex.Message;
+                return result;
             }
 
-            WriteCombined(outputPath, results);
-            WriteSummary(outputPath, results, platformVersion, pendingOnly);
+            if (result.Pending.Count == 0 && !run.IncludeEmpty)
+            {
+                Log.Information("{Name}: up to date", name);
+                return result;
+            }
 
-            Log.Information("Migration scripts written to {Path}", outputPath);
+            File.WriteAllText(Path.Combine(run.OutputPath, name + ".sql"), result.Sql);
+            result.Written = true;
+
+            if (run.PendingOnly && !result.Fallback)
+            {
+                Log.Information("{Name}: {Count} pending migration(s)", name, result.Pending.Count);
+            }
+            else
+            {
+                Log.Information("{Name}: {Count} migration(s), full script", name, result.Pending.Count);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// The owner (Platform, Security or module id), or owner.ContextName when the owner has several contexts.
+        /// </summary>
+        private static string GetUniqueName(DiscoveredContext context, HashSet<string> usedNames)
+        {
+            var name = usedNames.Add(context.Owner) ? context.Owner : $"{context.Owner}.{context.ContextType.Name}";
+            usedNames.Add(name);
+            return name;
         }
 
         private void ScriptContext(EfReflection ef, DiscoveredContext context, string connectionString, ContextResult result,
@@ -132,7 +162,7 @@ namespace GrabMigrator.Binaries
 
             var header = new StringBuilder()
                 .Append($"-- Migrations of '{result.Name}' ({context.ContextType.FullName})").Append(_nl)
-                .Append($"-- Target database: {result.Database.Server ?? "(unknown)"} / {result.Database.Database ?? "(unknown)"}").Append(_nl);
+                .Append($"-- Target database: {FormatDatabase(result.Database)}").Append(_nl);
 
             var all = dbContext.GetMigrations();
 
@@ -168,8 +198,8 @@ namespace GrabMigrator.Binaries
             {
                 // One warning per database; the other contexts on it don't try again
                 unreachableDatabases.Add(result.Database);
-                Log.Warning("Database {Server} / {Database} is unreachable ({Message}). Its contexts get full idempotent scripts.",
-                    result.Database.Server ?? "(unknown)", result.Database.Database ?? "(unknown)", ex.Message.Split(". ")[0].TrimEnd('.'));
+                Log.Warning("Database {Database} is unreachable ({Message}). Its contexts get full idempotent scripts.",
+                    FormatDatabase(result.Database), ex.Message.Split(". ")[0].TrimEnd('.'));
                 WriteFullScript("FALLBACK: database unreachable. Full IDEMPOTENT script.");
                 return;
             }
@@ -212,14 +242,14 @@ namespace GrabMigrator.Binaries
             {
                 context.Owner = context.ContextType.Name switch
                 {
-                    "PlatformDbContext" => "Platform",
-                    "SecurityDbContext" => "Security",
+                    "PlatformDbContext" => PlatformOwner,
+                    "SecurityDbContext" => SecurityOwner,
                     _ => context.ContextType.Name,
                 };
                 result.Add(context);
             }
 
-            result = result.OrderBy(x => x.Owner == "Platform" ? 0 : x.Owner == "Security" ? 1 : 2).ToList();
+            result = result.OrderBy(x => GetPlatformContextOrder(x.Owner)).ToList();
 
             var platformFiles = new HashSet<string>(Directory.GetFiles(_platformPath, "*.dll").Select(Path.GetFileName), StringComparer.OrdinalIgnoreCase);
 
@@ -273,31 +303,36 @@ namespace GrabMigrator.Binaries
         {
             var seen = new HashSet<Type>();
 
-            foreach (var path in assemblyPaths)
-            {
-                Assembly assembly;
-                try
-                {
-                    assembly = loadContext.LoadFromAssemblyName(AssemblyName.GetAssemblyName(path));
-                }
-                catch (Exception ex)
-                {
-                    Log.Warning("Could not load {Path}: {Message}", path, ex.Message);
-                    continue;
-                }
+            return assemblyPaths
+                .Select(x => TryLoadAssembly(loadContext, x))
+                .Where(x => x != null)
+                .SelectMany(x => FindContextsInAssembly(x, ef, owner, seen))
+                .ToList();
+        }
 
-                foreach (var factoryType in GetLoadableTypes(assembly))
-                {
-                    foreach (var contextType in ef.GetFactoryContextTypes(factoryType))
-                    {
-                        // Provider-specific factories come first, so a context keeps the first factory found
-                        if (seen.Add(contextType))
-                        {
-                            yield return new DiscoveredContext { Owner = owner, FactoryType = factoryType, ContextType = contextType };
-                        }
-                    }
-                }
+        private static Assembly TryLoadAssembly(PlatformAssemblyLoadContext loadContext, string path)
+        {
+            try
+            {
+                return loadContext.LoadFromAssemblyName(AssemblyName.GetAssemblyName(path));
             }
+            catch (Exception ex)
+            {
+                Log.Warning("Could not load {Path}: {Message}", path, ex.Message);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// The contexts created by design-time factories in the assembly. Provider-specific assemblies come first,
+        /// so a context keeps the first factory found (<paramref name="seen"/> is shared across assemblies).
+        /// </summary>
+        private static IEnumerable<DiscoveredContext> FindContextsInAssembly(Assembly assembly, EfReflection ef, string owner, HashSet<Type> seen)
+        {
+            return GetLoadableTypes(assembly)
+                .SelectMany(factoryType => ef.GetFactoryContextTypes(factoryType).Select(contextType => (factoryType, contextType)))
+                .Where(x => seen.Add(x.contextType))
+                .Select(x => new DiscoveredContext { Owner = owner, FactoryType = x.factoryType, ContextType = x.contextType });
         }
 
         private static IEnumerable<Type> GetLoadableTypes(Assembly assembly)
@@ -321,13 +356,18 @@ namespace GrabMigrator.Binaries
 
             return context.Owner switch
             {
-                "Platform" => main,
-                "Security" => _configuration.GetConnectionString(AuthConnectionStringName).EmptyToNull()
-                              ?? _configuration[ObsoleteAuthConnectionStringKey].EmptyToNull()
-                              ?? main,
+                PlatformOwner => main,
+                SecurityOwner => GetAuthConnectionString() ?? main,
                 _ => _configuration.GetConnectionString(context.Owner).EmptyToNull() ?? main,
             };
         }
+
+        /// <summary>
+        /// ConnectionStrings:VirtoCommerce.Auth, then the obsolete Auth:ConnectionString, as the platform does.
+        /// </summary>
+        private string GetAuthConnectionString() =>
+            _configuration.GetConnectionString(AuthConnectionStringName).EmptyToNull()
+            ?? _configuration[ObsoleteAuthConnectionStringKey].EmptyToNull();
 
         /// <summary>
         /// One combined script per target database: _combined.sql for the platform database,
@@ -336,38 +376,56 @@ namespace GrabMigrator.Binaries
         private static void WriteCombined(string outputPath, List<ContextResult> results)
         {
             var written = results.Where(x => x.Written).ToList();
-            var platformDatabase = results.FirstOrDefault(x => x.Name == "Platform")?.Database ?? written.FirstOrDefault()?.Database ?? default;
+            var platformDatabase = GetPlatformDatabase(results, written);
 
             foreach (var group in written.GroupBy(x => x.Database))
             {
-                var fileName = group.Key == platformDatabase
-                    ? CombinedFileName
-                    : $"_combined.{SanitizeFileName(group.Key.Database ?? "database")}.sql";
-
-                var combined = new StringBuilder()
-                    .Append("-- Combined migration script (platform -> security -> modules in dependency order)").Append(_nl)
-                    .Append($"-- Target database: {group.Key.Server ?? "(unknown)"} / {group.Key.Database ?? "(unknown)"}").Append(_nl)
-                    .Append($"-- Generated {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC").Append(_nl).Append(_nl);
-
-                foreach (var result in group)
-                {
-                    combined.Append("-- ============================================================").Append(_nl)
-                        .Append($"-- {result.Name}").Append(_nl)
-                        .Append("-- ============================================================").Append(_nl)
-                        .Append(result.Sql).Append(_nl).Append(_nl);
-                }
-
-                File.WriteAllText(Path.Combine(outputPath, fileName), combined.ToString());
+                File.WriteAllText(Path.Combine(outputPath, GetCombinedFileName(group.Key, platformDatabase)), BuildCombinedScript(group.Key, group));
             }
 
             // _combined.sql always exists, even when the platform database has nothing pending
             var combinedPath = Path.Combine(outputPath, CombinedFileName);
             if (!File.Exists(combinedPath))
             {
-                File.WriteAllText(combinedPath,
-                    $"-- No pending migrations for {platformDatabase.Server ?? "(unknown)"} / {platformDatabase.Database ?? "(unknown)"}. Generated {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC{_nl}");
+                File.WriteAllText(combinedPath, $"-- No pending migrations for {FormatDatabase(platformDatabase)}. Generated {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC{_nl}");
             }
         }
+
+        private static (string Server, string Database) GetPlatformDatabase(List<ContextResult> results, List<ContextResult> written)
+        {
+            var source = results.FirstOrDefault(x => x.Name == PlatformOwner) ?? written.FirstOrDefault();
+            return source?.Database ?? default;
+        }
+
+        private static string GetCombinedFileName((string Server, string Database) database, (string Server, string Database) platformDatabase)
+        {
+            return database == platformDatabase
+                ? CombinedFileName
+                : $"_combined.{SanitizeFileName(database.Database ?? "database")}.sql";
+        }
+
+        private static string BuildCombinedScript((string Server, string Database) database, IEnumerable<ContextResult> results)
+        {
+            var combined = new StringBuilder()
+                .Append("-- Combined migration script (platform -> security -> modules in dependency order)").Append(_nl)
+                .Append($"-- Target database: {FormatDatabase(database)}").Append(_nl)
+                .Append($"-- Generated {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC").Append(_nl).Append(_nl);
+
+            foreach (var result in results)
+            {
+                combined.Append("-- ============================================================").Append(_nl)
+                    .Append($"-- {result.Name}").Append(_nl)
+                    .Append("-- ============================================================").Append(_nl)
+                    .Append(result.Sql).Append(_nl).Append(_nl);
+            }
+
+            return combined.ToString();
+        }
+
+        private static string FormatDatabase((string Server, string Database) database) =>
+            $"{OrUnknown(database.Server)} / {OrUnknown(database.Database)}";
+
+        private static string OrUnknown(string value) => value ?? "(unknown)";
 
         /// <summary>
         /// What was grabbed from where: platform version, modules, and which context goes to which database.
@@ -380,7 +438,7 @@ namespace GrabMigrator.Binaries
                 .AppendLine()
                 .AppendLine($"- Platform: {platformVersion} ({_platformPath})")
                 .AppendLine($"- Provider: {_provider}")
-                .AppendLine($"- Mode: {(pendingOnly ? "pending migrations only (migration history read from the databases)" : "full idempotent scripts (no database access)")}")
+                .AppendLine($"- Mode: {GetModeDescription(pendingOnly)}")
                 .AppendLine($"- Generated: {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC")
                 .AppendLine()
                 .AppendLine("| Context | Server | Database | Migrations in script | File |")
@@ -388,8 +446,7 @@ namespace GrabMigrator.Binaries
 
             foreach (var result in results)
             {
-                var pending = result.Error != null ? $"ERROR: {result.Error}" : result.Fallback ? $"{result.Pending.Count} (database unreachable, full script)" : result.Pending.Count.ToString();
-                sb.AppendLine($"| {result.Name} | {result.Database.Server ?? "(unknown)"} | {result.Database.Database ?? "(unknown)"} | {pending} | {(result.Written ? result.Name + ".sql" : "-")} |");
+                sb.AppendLine(FormatSummaryRow(result));
             }
 
             sb.AppendLine().AppendLine("## Installed modules").AppendLine();
@@ -400,6 +457,41 @@ namespace GrabMigrator.Binaries
 
             File.WriteAllText(Path.Combine(outputPath, SummaryFileName), sb.ToString());
         }
+
+        private static string GetModeDescription(bool pendingOnly) => pendingOnly
+            ? "pending migrations only (migration history read from the databases)"
+            : "full idempotent scripts (no database access)";
+
+        private static string FormatSummaryRow(ContextResult result)
+        {
+            var file = result.Written ? result.Name + ".sql" : "-";
+            return $"| {result.Name} | {OrUnknown(result.Database.Server)} | {OrUnknown(result.Database.Database)} | {FormatMigrationsCell(result)} | {file} |";
+        }
+
+        private static string FormatMigrationsCell(ContextResult result)
+        {
+            if (result.Error != null)
+            {
+                return $"ERROR: {result.Error}";
+            }
+
+            if (result.Fallback)
+            {
+                return $"{result.Pending.Count} (database unreachable, full script)";
+            }
+
+            return result.Pending.Count.ToString(CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
+        /// Platform first, security second, anything else from the platform assemblies after them.
+        /// </summary>
+        private static int GetPlatformContextOrder(string owner) => owner switch
+        {
+            PlatformOwner => 0,
+            SecurityOwner => 1,
+            _ => int.MaxValue,
+        };
 
         /// <summary>
         /// Modules in dependency order (dependencies first), ties by id.
@@ -447,6 +539,32 @@ namespace GrabMigrator.Binaries
         {
             var invalid = Path.GetInvalidFileNameChars();
             return new string(value.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
+        }
+
+        /// <summary>
+        /// Settings and shared state of one Grab run.
+        /// </summary>
+        private sealed class GrabRun
+        {
+            public GrabRun(EfReflection ef, string outputPath, bool includeEmpty, bool pendingOnly)
+            {
+                Ef = ef;
+                OutputPath = outputPath;
+                IncludeEmpty = includeEmpty;
+                PendingOnly = pendingOnly;
+            }
+
+            public EfReflection Ef { get; }
+
+            public string OutputPath { get; }
+
+            public bool IncludeEmpty { get; }
+
+            public bool PendingOnly { get; }
+
+            public HashSet<string> UsedNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+            public HashSet<(string Server, string Database)> UnreachableDatabases { get; } = new();
         }
 
         private sealed class DiscoveredContext

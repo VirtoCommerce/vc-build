@@ -404,28 +404,43 @@ namespace GrabMigrator
 
         private static void RunEfMigrationsScript(Config config, string migrationFile, string moduleName, string migrationName, string statementsFilePath)
         {
-            var workingDirectory = FindProjectDirectory(migrationFile);
-
-            // Idempotent (self-guarding) script, unless a precise pending-only range was already resolved
-            var idempotentArg = config.Idempotent && !config.PendingOnly ? "-i" : string.Empty;
-
-            var contextArg = config.ContextNames != null && config.ContextNames.TryGetValue(moduleName, out var contextName) && !string.IsNullOrEmpty(contextName)
-                ? $"--context {contextName}"
-                : string.Empty;
-
             var efTool = Process.Start(new ProcessStartInfo
             {
-                WorkingDirectory = workingDirectory,
+                WorkingDirectory = FindProjectDirectory(migrationFile),
                 FileName = "dotnet",
-                Arguments = $"ef migrations script {migrationName} -o {statementsFilePath} {idempotentArg} {(config.VerboseEFTool ? "-v" : "")} {contextArg}",
+                Arguments = BuildEfScriptArguments(config, moduleName, migrationName, statementsFilePath),
             });
 
-            efTool?.WaitForExit();
-
-            if (efTool == null || efTool.ExitCode != 0)
+            if (efTool == null)
             {
-                throw new InvalidOperationException($"dotnet-ef failed for module {moduleName} (exit code {efTool?.ExitCode.ToString() ?? "n/a"}).");
+                throw new InvalidOperationException($"dotnet-ef failed for module {moduleName} (exit code n/a).");
             }
+
+            efTool.WaitForExit();
+
+            if (efTool.ExitCode != 0)
+            {
+                throw new InvalidOperationException($"dotnet-ef failed for module {moduleName} (exit code {efTool.ExitCode}).");
+            }
+        }
+
+        private static string BuildEfScriptArguments(Config config, string moduleName, string migrationName, string statementsFilePath)
+        {
+            // Idempotent (self-guarding) script, unless a precise pending-only range was already resolved
+            var idempotentArg = config.Idempotent && !config.PendingOnly ? "-i" : string.Empty;
+            var verboseArg = config.VerboseEFTool ? "-v" : "";
+
+            return $"ef migrations script {migrationName} -o {statementsFilePath} {idempotentArg} {verboseArg} {GetContextArgument(config, moduleName)}";
+        }
+
+        private static string GetContextArgument(Config config, string moduleName)
+        {
+            if (config.ContextNames == null || !config.ContextNames.TryGetValue(moduleName, out var contextName) || string.IsNullOrEmpty(contextName))
+            {
+                return string.Empty;
+            }
+
+            return $"--context {contextName}";
         }
 
         private static string FindProjectDirectory(string migrationFile)

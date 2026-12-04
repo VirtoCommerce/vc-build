@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data.Common;
+using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
 
@@ -73,9 +74,11 @@ namespace GrabMigrator.Binaries
         {
             foreach (var key in keys)
             {
-                if (builder.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value?.ToString()))
+                var text = builder.TryGetValue(key, out var value) ? Convert.ToString(value, CultureInfo.InvariantCulture) : null;
+
+                if (!string.IsNullOrWhiteSpace(text))
                 {
-                    return value.ToString();
+                    return text;
                 }
             }
 
